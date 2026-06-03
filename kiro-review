@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# --- Dependency check ---
+missing=()
+command -v fzf >/dev/null 2>&1 || missing+=(fzf)
+command -v glab >/dev/null 2>&1 || missing+=(glab)
+command -v kiro-cli >/dev/null 2>&1 || missing+=(kiro-cli)
+command -v git >/dev/null 2>&1 || missing+=(git)
+
+if [[ ${#missing[@]} -gt 0 ]]; then
+  echo "Missing dependencies: ${missing[*]}"
+  if command -v brew >/dev/null 2>&1; then
+    read -rp "Install via brew? [y/N] " ans
+    [[ "$ans" == [yY] ]] && brew install "${missing[@]}"
+  else
+    echo "Please install: ${missing[*]}"
+    exit 1
+  fi
+fi
+
+# --- Source selection ---
+source_type=$(printf "Select commits\nSelect GitLab MR" | fzf --prompt="Source: " --height=5)
+
+if [[ "$source_type" == "Select commits" ]]; then
+  commits=$(git log --oneline -50 | fzf --multi --prompt="Select commits (TAB to multi-select): " --height=20)
+  [[ -z "$commits" ]] && echo "No commits selected." && exit 1
+  commit_hashes=$(echo "$commits" | awk '{print $1}')
+  diff=$(echo "$commit_hashes" | while read -r hash; do git show "$hash" --stat --patch; done)
+  context="Commits:
+$commits
+
+Diff:
+$diff"
+
+elif [[ "$source_type" == "Select GitLab MR" ]]; then
+  mr_line=$(glab mr list 2>/dev/null | fzf --prompt="Select MR: " --height=20)
+  [[ -z "$mr_line" ]] && echo "No MR selected." && exit 1
+  mr_id=$(echo "$mr_line" | grep -oE '![0-9]+' | head -1 | tr -d '!')
+  [[ -z "$mr_id" ]] && echo "Could not parse MR ID." && exit 1
+
+  mr_title=$(glab mr view "$mr_id" --output json | python3 -c "import sys,json;print(json.load(sys.stdin)['title'])")
+  mr_desc=$(glab mr view "$mr_id" --output json | python3 -c "import sys,json;print(json.load(sys.stdin)['description'])")
+  mr_diff=$(glab mr diff "$mr_id")
+
+  context="Merge Request !${mr_id}
+Title: $mr_title
+Description: $mr_desc
+
+Diff:
+$mr_diff"
+fi
+
+# --- Action selection ---
+action=$(printf "Review\nPrompt" | fzf --prompt="Action: " --height=5)
+
+if [[ "$action" == "Review" ]]; then
+  prompt="Please review the following changes. Provide feedback on code quality, potential bugs, performance issues, and suggestions for improvement.
+
+$context"
+elif [[ "$action" == "Prompt" ]]; then
+  read -rp "Enter your prompt: " user_prompt
+  prompt="$user_prompt
+
+$context"
+fi
+
+exec kiro-cli chat --trust-all-tools "$prompt"
